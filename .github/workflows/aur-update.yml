@@ -1,0 +1,99 @@
+name: aur-update
+
+# Resolve the newest x86_64 client .deb from the ctyun portal, rewrite
+# PKGBUILD/.SRCINFO, commit to GitHub, and push to AUR.
+# Dry-run (default when dispatched manually) does everything except the pushes.
+
+on:
+  schedule:
+    - cron: '30 21 * * *'   # 05:30 Asia/Shanghai daily
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Skip GitHub/AUR pushes'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: aur-update
+  cancel-in-progress: false
+
+env:
+  PKG: ctyun-clouddesk-bin
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve latest x86_64 .deb
+        id: resolve
+        run: |
+          url=$(python3 scripts/resolve_deb.py)
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "resolved: $url"
+
+      - name: Download and hash
+        id: deb
+        run: |
+          curl -fL --retry 3 --retry-delay 5 -A "Mozilla/5.0" \
+            -o payload.deb "${{ steps.resolve.outputs.url }}"
+          echo "version=$(dpkg-deb -f payload.deb Version)" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum payload.deb | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          dpkg-deb -f payload.deb Package Installed-Size
+
+      - name: Rewrite PKGBUILD and .SRCINFO
+        id: bump
+        run: |
+          cur=$(sed -n 's/^pkgver=//p' PKGBUILD)
+          new="${{ steps.deb.outputs.version }}"
+          if [ "$cur" = "$new" ]; then
+            echo "already at $new"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 scripts/bump_pkgbuild.py \
+            --url "${{ steps.resolve.outputs.url }}" \
+            --version "$new" \
+            --sha256 "${{ steps.deb.outputs.sha256 }}" || rc=$?
+          rc=${rc:-0}
+          if [ "$rc" = "3" ]; then echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          [ "$rc" = "0" ] || exit "$rc"
+          bash -n PKGBUILD   # syntax check only
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Commit to GitHub
+        if: steps.bump.outputs.changed == 'true' && inputs.dry_run != true
+        run: |
+          git config user.name "aur-update-bot"
+          git config user.email "aur-update-bot@users.noreply.github.com"
+          git add PKGBUILD .SRCINFO
+          git commit -m "Update to ${{ steps.deb.outputs.version }}"
+          git push origin master
+
+      - name: Push to AUR
+        if: steps.bump.outputs.changed == 'true' && inputs.dry_run != true
+        env:
+          AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          test -n "$AUR_KEY" || { echo "::error::AUR_SSH_PRIVATE_KEY secret not set"; exit 1; }
+          mkdir -p ~/.ssh
+          printf '%s\n' "$AUR_KEY" > ~/.ssh/aur_key
+          chmod 600 ~/.ssh/aur_key
+          ssh-keyscan -H aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur_key -o IdentitiesOnly=yes"
+          git remote add aur "ssh://aur@aur.archlinux.org/${PKG}.git"
+          git fetch aur master
+          git push aur HEAD:master
+
+      - name: Dry-run summary
+        if: steps.bump.outputs.changed == 'true' && inputs.dry_run == true
+        run: |
+          echo "### dry-run: would update to ${{ steps.deb.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+          git diff --stat
